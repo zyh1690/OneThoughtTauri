@@ -1,10 +1,11 @@
 // 与 Electron 版 OneThought 数据格式兼容的存储层（仅在本 Tauri 工程内实现，不修改原仓库）
 
-use chrono::{Datelike, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::path::PathBuf;
 use std::sync::RwLock;
 use uuid::Uuid;
@@ -172,27 +173,62 @@ impl ConfigStore {
 pub struct ThoughtRepository {
     thoughts_file: PathBuf,
     thoughts: HashMap<String, Thought>,
+    // Sort by absolute time and retain the date in the timestamp's own offset for grouping.
+    timeline: [BTreeMap<(i64, String), NaiveDate>; 2],
+    tag_counts: HashMap<String, [usize; 2]>,
 }
 
 impl ThoughtRepository {
     pub fn load(thoughts_file: PathBuf) -> Self {
-        let mut thoughts = HashMap::new();
-        if thoughts_file.exists() {
-            if let Ok(f) = fs::File::open(&thoughts_file) {
-                for line in BufReader::new(f).lines().flatten() {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    if let Ok(t) = serde_json::from_str::<Thought>(&line) {
-                        thoughts.insert(t.id.clone(), t);
-                    }
+        let mut repo = Self {
+            thoughts_file,
+            thoughts: HashMap::new(),
+            timeline: Default::default(),
+            tag_counts: HashMap::new(),
+        };
+        if let Ok(file) = fs::File::open(&repo.thoughts_file) {
+            for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
+                if let Ok(thought) = serde_json::from_slice::<Thought>(&line) {
+                    repo.upsert(thought);
                 }
             }
         }
-        Self {
-            thoughts_file,
-            thoughts,
+        repo
+    }
+
+    fn upsert(&mut self, thought: Thought) {
+        self.remove(&thought.id);
+        let status = thought.archived as usize;
+        if let Ok(date) = DateTime::parse_from_rfc3339(&thought.created_at) {
+            let key = (date.timestamp_millis(), thought.id.clone());
+            self.timeline[status].insert(key, date.date_naive());
         }
+        for tag in &thought.tags {
+            if let Some(counts) = self.tag_counts.get_mut(tag) {
+                counts[status] += 1;
+            } else {
+                let mut counts = [0, 0];
+                counts[status] = 1;
+                self.tag_counts.insert(tag.clone(), counts);
+            }
+        }
+        self.thoughts.insert(thought.id.clone(), thought);
+    }
+
+    fn remove(&mut self, id: &str) -> Option<Thought> {
+        let thought = self.thoughts.remove(id)?;
+        let status = thought.archived as usize;
+        if let Ok(date) = DateTime::parse_from_rfc3339(&thought.created_at) {
+            self.timeline[status].remove(&(date.timestamp_millis(), thought.id.clone()));
+        }
+        for tag in &thought.tags {
+            let counts = self.tag_counts.get_mut(tag).expect("indexed tag");
+            counts[status] -= 1;
+            if *counts == [0, 0] {
+                self.tag_counts.remove(tag);
+            }
+        }
+        Some(thought)
     }
 
     pub fn create(
@@ -224,10 +260,8 @@ impl ThoughtRepository {
     }
 
     pub fn update(&mut self, id: &str, patch: serde_json::Value) -> Option<Thought> {
-        let current = self.thoughts.get(id)?.clone();
-        let updated_at = Utc::now().to_rfc3339();
-        let mut next = current.clone();
-        next.updated_at = updated_at;
+        let mut next = self.thoughts.get(id)?.clone();
+        next.updated_at = Utc::now().to_rfc3339();
         if let Some(v) = patch.get("content").and_then(|v| v.as_str()) {
             next.content = v.to_string();
         }
@@ -237,7 +271,7 @@ impl ThoughtRepository {
         if let Some(v) = patch.get("archived").and_then(|v| v.as_bool()) {
             next.archived = v;
         }
-        self.thoughts.insert(id.to_string(), next.clone());
+        self.upsert(next.clone());
         self.compact();
         Some(next)
     }
@@ -249,28 +283,17 @@ impl ThoughtRepository {
     }
 
     pub fn tag_metadata(&self) -> Vec<TagMetadata> {
-        let mut tags: HashMap<&str, (usize, usize)> = HashMap::new();
-        for thought in self.thoughts.values() {
-            for tag in &thought.tags {
-                let entry = tags.entry(tag.as_str()).or_insert((0, 0));
-                if thought.archived {
-                    entry.1 += 1;
-                } else {
-                    entry.0 += 1;
-                }
-            }
-        }
-
-        let mut out: Vec<_> = tags
-            .into_iter()
-            .map(|(name, (active_count, archived_count))| TagMetadata {
-                name: name.to_string(),
+        let mut out: Vec<_> = self
+            .tag_counts
+            .iter()
+            .map(|(name, &[active_count, archived_count])| TagMetadata {
+                name: name.clone(),
                 active_count,
                 archived_count,
                 total_count: active_count + archived_count,
             })
             .collect();
-        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        out.sort_by_cached_key(|tag| (tag.name.to_lowercase(), tag.name.clone()));
         out
     }
 
@@ -278,71 +301,80 @@ impl ThoughtRepository {
         let from_ts = options
             .from
             .as_ref()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|t| t.timestamp_millis())
             .unwrap_or(i64::MIN);
         let to_ts = options
             .to
             .as_ref()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|t| t.timestamp_millis())
             .unwrap_or(i64::MAX);
-        let tags: HashSet<String> = options
+        let limit = options.limit.map_or(usize::MAX, |n| n as usize);
+        if from_ts > to_ts || limit == 0 {
+            return Vec::new();
+        }
+        let tags: HashSet<&str> = options
             .tags
             .as_deref()
             .unwrap_or(&[])
             .iter()
-            .cloned()
+            .map(String::as_str)
             .collect();
         let view_month = options.view_mode == "month";
-        let mut matched: Vec<(i64, String, &Thought)> = Vec::new();
-
-        for item in self.thoughts.values() {
-            let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&item.created_at) else {
-                continue;
-            };
-            let ts = dt.timestamp_millis();
-            if ts < from_ts || ts > to_ts {
-                continue;
-            }
-            if let Some(archived) = options.archived {
-                if item.archived != archived {
-                    continue;
-                }
-            }
-            if !tags.is_empty() && !item.tags.iter().any(|t| tags.contains(t)) {
-                continue;
-            }
-
-            let key = if view_month {
-                format!("{:04}-{:02}", dt.year(), dt.month())
+        let bounds = || {
+            let upper = to_ts
+                .checked_add(1)
+                .map_or(Unbounded, |next| Excluded((next, String::new())));
+            (Included((from_ts, String::new())), upper)
+        };
+        let mut active = (options.archived != Some(true))
+            .then(|| self.timeline[0].range(bounds()).rev())
+            .into_iter()
+            .flatten()
+            .peekable();
+        let mut archived = (options.archived != Some(false))
+            .then(|| self.timeline[1].range(bounds()).rev())
+            .into_iter()
+            .flatten()
+            .peekable();
+        let newest_first = std::iter::from_fn(|| {
+            if active.peek() >= archived.peek() {
+                active.next()
             } else {
-                format!("{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.day())
-            };
-            matched.push((ts, key, item));
+                archived.next()
+            }
+        });
+        let page = newest_first
+            .map(|((_, id), date)| (&self.thoughts[id], date))
+            .filter(|(item, _)| {
+                tags.is_empty() || item.tags.iter().any(|tag| tags.contains(tag.as_str()))
+            })
+            .skip(options.offset.unwrap_or(0) as usize)
+            .take(limit);
+
+        let mut grouped: BTreeMap<(i32, u32, u32), Vec<Thought>> = BTreeMap::new();
+        for (item, date) in page {
+            let day = if view_month { 0 } else { date.day() };
+            let key = (date.year(), date.month(), day);
+            grouped.entry(key).or_default().push(item.clone());
         }
-
-        matched.sort_by(|a, b| b.0.cmp(&a.0));
-
-        let offset = options.offset.unwrap_or(0) as usize;
-        let limit = options.limit.map(|n| n as usize).unwrap_or(usize::MAX);
-        let mut grouped: HashMap<String, Vec<Thought>> = HashMap::new();
-        for (_, group_key, item) in matched.into_iter().skip(offset).take(limit) {
-            grouped.entry(group_key).or_default().push(item.clone());
-        }
-
-        let mut keys: Vec<_> = grouped.keys().cloned().collect();
-        keys.sort_by(|a, b| b.cmp(a));
-        keys.into_iter()
-            .map(|group_key| {
-                let items = grouped.remove(&group_key).unwrap_or_default();
+        grouped
+            .into_iter()
+            .rev()
+            .map(|((year, month, day), items)| {
+                let group_key = if view_month {
+                    format!("{year:04}-{month:02}")
+                } else {
+                    format!("{year:04}-{month:02}-{day:02}")
+                };
                 GroupedThoughts { group_key, items }
             })
             .collect()
     }
 
     pub fn delete(&mut self, id: &str) -> bool {
-        if self.thoughts.remove(id).is_some() {
+        if self.remove(id).is_some() {
             self.compact();
             true
         } else {
@@ -353,7 +385,7 @@ impl ThoughtRepository {
     pub fn delete_many(&mut self, ids: &[String]) -> usize {
         let mut deleted = 0usize;
         for id in ids {
-            if self.thoughts.remove(id).is_some() {
+            if self.remove(id).is_some() {
                 deleted += 1;
             }
         }
@@ -364,18 +396,17 @@ impl ThoughtRepository {
     }
 
     pub fn remove_tag(&mut self, tag_name: &str) -> bool {
-        let mut updated = false;
+        if self.tag_counts.remove(tag_name).is_none() {
+            return false;
+        }
         for t in self.thoughts.values_mut() {
             if t.tags.iter().any(|x| x == tag_name) {
                 t.tags.retain(|x| x != tag_name);
                 t.updated_at = Utc::now().to_rfc3339();
-                updated = true;
             }
         }
-        if updated {
-            self.compact();
-        }
-        updated
+        self.compact();
+        true
     }
 
     fn append_thought(&mut self, thought: &Thought) {
@@ -385,7 +416,7 @@ impl ThoughtRepository {
             .append(true)
             .open(&self.thoughts_file)
             .and_then(|mut f| f.write_all(line.as_bytes()));
-        self.thoughts.insert(thought.id.clone(), thought.clone());
+        self.upsert(thought.clone());
     }
 
     fn compact(&mut self) {
@@ -432,12 +463,9 @@ mod tests {
     }
 
     fn repo_with(thoughts: Vec<Thought>) -> ThoughtRepository {
-        let mut repo = ThoughtRepository {
-            thoughts_file: temp_store_path("repo"),
-            thoughts: HashMap::new(),
-        };
+        let mut repo = ThoughtRepository::load(temp_store_path("repo"));
         for item in thoughts {
-            repo.thoughts.insert(item.id.clone(), item);
+            repo.upsert(item);
         }
         repo
     }
@@ -498,18 +526,91 @@ mod tests {
     }
 
     #[test]
+    fn query_merges_statuses_and_filters_before_paging_at_inclusive_bounds() {
+        let repo = repo_with(vec![
+            thought("old", "2026-05-31T23:59:59Z", true, &["work"]),
+            thought("keep", "2026-05-31T20:00:00-04:00", false, &["work"]),
+            thought("skip-tag", "2026-06-01T00:00:01Z", false, &["life"]),
+            thought("skip-offset", "2026-06-01T00:00:02Z", true, &["work"]),
+            thought("future", "2026-06-01T00:00:03Z", false, &["work"]),
+            thought("invalid", "unknown", false, &["work"]),
+        ]);
+        let mut options = QueryOptions {
+            view_mode: "month".to_string(),
+            from: Some("2026-06-01T00:00:00Z".to_string()),
+            to: Some("2026-06-01T00:00:02Z".to_string()),
+            archived: None,
+            tags: Some(vec!["work".to_string()]),
+            limit: Some(1),
+            offset: Some(1),
+        };
+        let groups = repo.query_grouped(&options);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].group_key, "2026-05");
+        assert_eq!(groups[0].items[0].id, "keep");
+
+        options.offset = None;
+        assert_eq!(repo.query_grouped(&options)[0].items[0].id, "skip-offset");
+        options.from = options.to.take();
+        options.to = Some("2026-05-31T00:00:00Z".to_string());
+        assert!(repo.query_grouped(&options).is_empty());
+    }
+
+    #[test]
+    fn loaded_duplicates_and_mutations_keep_indexes_in_sync() {
+        let path = temp_store_path("indexes");
+        let contents = [
+            thought("kept", "2026-06-01T00:00:00Z", false, &["stale"]),
+            thought("kept", "2026-06-02T00:00:00Z", true, &["work", "work"]),
+            thought("removed", "unknown", false, &["work"]),
+        ]
+        .iter()
+        .map(|item| serde_json::to_string(item).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(&path, contents).unwrap();
+        let mut repo = ThoughtRepository::load(path.clone());
+        assert_eq!(repo.tag_metadata().len(), 1);
+        assert_eq!(repo.tag_metadata()[0].archived_count, 2);
+        assert_eq!(repo.tag_metadata()[0].active_count, 1);
+
+        let patch = serde_json::json!({ "archived": false, "tags": ["life"] });
+        assert!(!repo.update("kept", patch).unwrap().archived);
+        assert_eq!(repo.tag_metadata()[0].name, "life");
+        assert!(repo.remove_tag("life"));
+        assert!(repo.delete("removed"));
+        assert!(repo.tag_metadata().is_empty());
+
+        let options = QueryOptions {
+            view_mode: "day".to_string(),
+            from: None,
+            to: None,
+            archived: Some(false),
+            tags: None,
+            limit: None,
+            offset: None,
+        };
+        let groups = repo.query_grouped(&options);
+        let reloaded = ThoughtRepository::load(path.clone());
+        fs::remove_file(path).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].group_key, "2026-06-02");
+        assert_eq!(groups[0].items[0].id, "kept");
+        assert!(groups[0].items[0].tags.is_empty());
+        assert_eq!(reloaded.query_grouped(&options)[0].items[0].id, "kept");
+        assert!(reloaded.tag_metadata().is_empty());
+    }
+
+    #[test]
     fn delete_many_compacts_once_and_preserves_jsonl_compatibility() {
         let path = temp_store_path("delete-many");
-        let mut repo = ThoughtRepository {
-            thoughts_file: path.clone(),
-            thoughts: HashMap::new(),
-        };
+        let mut repo = ThoughtRepository::load(path.clone());
         for item in [
             thought("1", "2026-06-01T09:00:00Z", false, &["work"]),
             thought("2", "2026-06-01T10:00:00Z", true, &["work"]),
             thought("3", "2026-06-01T11:00:00Z", true, &["rust"]),
         ] {
-            repo.thoughts.insert(item.id.clone(), item);
+            repo.upsert(item);
         }
         repo.compact();
 

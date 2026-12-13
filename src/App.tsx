@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import * as api from "./api";
@@ -222,6 +222,8 @@ function HotkeyInput({ value, onChange }: { value: string; onChange: (v: string)
 
 const TAG_COLORS = ["0", "1", "2", "3", "4"] as const;
 const TIMELINE_LIMIT = 500;
+const EMPTY_GROUPS: GroupedThoughts[] = [];
+const MARKDOWN_PLUGINS = [remarkGfm];
 
 function tagColorIndex(tag: string, allTags: string[]): string {
   const i = allTags.indexOf(tag);
@@ -398,6 +400,22 @@ export default function App() {
   useEffect(() => {
     void reload();
   }, [reload]);
+
+  const refreshTimeline = useCallback(() => void reloadRef.current(), []);
+  const archiveThought = useCallback((id: string) => {
+    void api.archiveThought(id, true).then(refreshTimeline);
+  }, [refreshTimeline]);
+  const restoreThought = useCallback((id: string) => {
+    void api.archiveThought(id, false).then(refreshTimeline);
+  }, [refreshTimeline]);
+  const confirmDeleteThought = useCallback((id: string) => {
+    setConfirmModal({
+      title: "彻底删除",
+      message: "将永久删除这条记录，无法恢复，确认继续？",
+      confirmLabel: "确认删除",
+      onConfirm: () => void api.deleteThought(id).then(refreshTimeline),
+    });
+  }, [refreshTimeline]);
 
   useEffect(() => {
     if (showQuickCapture) {
@@ -821,11 +839,11 @@ export default function App() {
               </div>
             </section>
             <ThoughtTimeline
-              groups={loadedView === "home" ? groups : []}
+              groups={loadedView === "home" ? groups : EMPTY_GROUPS}
               allTags={allTags}
               loading={timelineLoading && loadedView !== "home"}
-              onArchive={(id) => void api.archiveThought(id, true).then(() => reload())}
-              onUpdate={() => void reload()}
+              onArchive={archiveThought}
+              onUpdate={refreshTimeline}
             />
           </>
         )}
@@ -862,16 +880,9 @@ export default function App() {
               groups={groups}
               allTags={allTags}
               loading={timelineLoading && loadedView !== "archive"}
-              onArchive={(id) => void api.archiveThought(id, false).then(() => reload())}
-              onUpdate={() => void reload()}
-              onDelete={(id) => {
-                setConfirmModal({
-                  title: "彻底删除",
-                  message: "将永久删除这条记录，无法恢复，确认继续？",
-                  confirmLabel: "确认删除",
-                  onConfirm: () => void api.deleteThought(id).then(() => reload()),
-                });
-              }}
+              onArchive={restoreThought}
+              onUpdate={refreshTimeline}
+              onDelete={confirmDeleteThought}
               archiveLabel="取消归档"
               readOnly
             />
@@ -1262,7 +1273,7 @@ export default function App() {
   );
 }
 
-function ThoughtTimeline({
+const ThoughtTimeline = memo(function ThoughtTimeline({
   groups,
   allTags,
   loading = false,
@@ -1340,7 +1351,7 @@ function ThoughtTimeline({
 
             {readOnly ? (
               <div className="detail-readonly-content markdown-body">
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>{detailThought.content}</ReactMarkdown>
+                <ThoughtMarkdown content={detailThought.content} />
               </div>
             ) : (
               <textarea
@@ -1430,7 +1441,11 @@ function ThoughtTimeline({
       </div>
     </>
   );
-}
+});
+
+const ThoughtMarkdown = memo(function ThoughtMarkdown({ content }: { content: string }) {
+  return <ReactMarkdown remarkPlugins={MARKDOWN_PLUGINS}>{content}</ReactMarkdown>;
+});
 
 function ThoughtCard({
   thought,
@@ -1462,7 +1477,7 @@ function ThoughtCard({
         )}
       </div>
       <div className="card-content card-content-md">
-        <ReactMarkdown remarkPlugins={[remarkGfm]}>{thought.content}</ReactMarkdown>
+        <ThoughtMarkdown content={thought.content} />
       </div>
       <div className="card-actions card-actions-right">
         <button type="button" className="btn-detail" onClick={onDetail}>
