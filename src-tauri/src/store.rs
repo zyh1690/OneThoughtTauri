@@ -252,7 +252,7 @@ impl ThoughtRepository {
             summary_id: None,
             meta: ThoughtMeta {
                 device: device.to_string(),
-                app_version: "0.1.0".to_string(),
+                app_version: env!("CARGO_PKG_VERSION").to_string(),
             },
         };
         self.append_thought(&thought);
