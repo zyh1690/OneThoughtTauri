@@ -12,7 +12,7 @@ use store::{
 use tauri::{Emitter, Manager};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri_plugin_global_shortcut::GlobalShortcutExt as _;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt as _, Shortcut, ShortcutEvent, ShortcutState};
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_autostart::ManagerExt as _;
 
@@ -199,7 +199,8 @@ fn thought_list_all(state: tauri::State<AppState>) -> Result<Vec<Thought>, Strin
     Ok(repo.get_all())
 }
 
-#[tauri::command]
+// Quick capture requests tags on focus. Keep sorting and serialization off the window thread.
+#[tauri::command(async)]
 fn tag_metadata(state: tauri::State<AppState>) -> Result<Vec<TagMetadata>, String> {
     let repo = state.thoughts.read().map_err(|e| e.to_string())?;
     Ok(repo.tag_metadata())
@@ -383,6 +384,30 @@ fn tag_remove(state: tauri::State<AppState>, app: tauri::AppHandle, tag_name: St
     Ok(updated)
 }
 
+fn show_quick_capture(win: &tauri::WebviewWindow) -> tauri::Result<()> {
+    if win.is_minimized()? {
+        win.unminimize()?;
+    }
+    win.show()?;
+    win.set_focus()?;
+    // The foreground HWND and WebView2's keyboard focus are separate.
+    #[cfg(windows)]
+    win.as_ref().set_focus()?;
+    // A repeated shortcut may not produce a new window focus event.
+    win.emit_to(win.label(), "quick_capture_activated", ())
+}
+
+fn on_quick_capture_shortcut(app: &tauri::AppHandle, _: &Shortcut, event: ShortcutEvent) {
+    if event.state() != ShortcutState::Pressed {
+        return;
+    }
+    if let Some(win) = app.get_webview_window("quick_capture") {
+        if let Err(error) = show_quick_capture(&win) {
+            app_log(&format!("[quick_capture] 唤起失败: {error}"));
+        }
+    }
+}
+
 /// Re-register the global hotkey at runtime. Called after the user saves a new hotkey in Settings.
 #[tauri::command]
 fn update_hotkey(
@@ -397,14 +422,9 @@ fn update_hotkey(
         let _ = app.global_shortcut().unregister(active.as_str());
     }
 
-    let result = app.global_shortcut().on_shortcut(new_hotkey.as_str(), |handle, _, event| {
-        if event.state() == tauri_plugin_global_shortcut::ShortcutState::Pressed {
-            if let Some(win) = handle.get_webview_window("quick_capture") {
-                let _ = win.show();
-                let _ = win.set_focus();
-            }
-        }
-    });
+    let result = app
+        .global_shortcut()
+        .on_shortcut(new_hotkey.as_str(), on_quick_capture_shortcut);
 
     match result {
         Ok(_) => {
@@ -553,14 +573,9 @@ fn main() {
             app_log("AppState 已注册，后端命令可用");
 
             app_log("注册全局快捷键...");
-            let shortcut_result = app.global_shortcut().on_shortcut(hotkey.as_str(), |handle, _, event| {
-                if event.state() == tauri_plugin_global_shortcut::ShortcutState::Pressed {
-                    if let Some(win) = handle.get_webview_window("quick_capture") {
-                        let _ = win.show();
-                        let _ = win.set_focus();
-                    }
-                }
-            });
+            let shortcut_result = app
+                .global_shortcut()
+                .on_shortcut(hotkey.as_str(), on_quick_capture_shortcut);
             match shortcut_result {
                 Ok(_) => {
                     app_log(&format!("全局快捷键 {} 注册成功", hotkey));

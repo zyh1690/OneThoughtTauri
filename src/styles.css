@@ -7,7 +7,7 @@ html.qc-mode body {
   background: var(--bg-elevated) !important;
 }
 
-/* #root shrinks to content height (fitHeight sets window size) */
+/* Let the card determine the height observed by ResizeObserver. */
 html.qc-mode #root {
   height: auto !important;
   overflow: visible !important;
